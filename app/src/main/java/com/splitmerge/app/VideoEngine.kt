@@ -34,8 +34,10 @@ import kotlin.math.ceil
 
 object VideoEngine {
 
-    // Soft target of 8.8 MB leaves room for MP4 moov/header overhead so parts stay ~9 MB or under
-    const val TARGET_CHUNK_BYTES = 8_800_000L
+    // Soft keyframe cut at 7.0 MB + hard ceiling at 8.85 MB guarantees every MP4 stays strictly <= 9.0 MB
+    const val SOFT_CHUNK_BYTES = 7_000_000L
+    const val HARD_CHUNK_BYTES = 8_850_000L
+    const val TARGET_CHUNK_BYTES = 7_800_000L
 
     data class VideoAnalysis(
         val item: VideoItem,
@@ -238,7 +240,7 @@ object VideoEngine {
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
                 mediaUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IllegalStateException("Cannot create $partName in $relativeFolder")
+                    ?: throw IllegalStateException("Cannot create $partName in$relativeFolder")
                 pfd = resolver.openFileDescriptor(mediaUri, "rw")
                     ?: throw IllegalStateException("Cannot open $partName")
                 muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -336,11 +338,12 @@ object VideoEngine {
                 val flags = extractor.sampleFlags
                 val isSync = (flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
 
-                // Split cleanly at keyframe boundary once chunk reaches ~8.8 MB
-                val shouldSplitVideo = (trackIdx == inVideoTrack && isSync && chunkBytes >= TARGET_CHUNK_BYTES)
-                val shouldSplitAudioOnly = (inVideoTrack == -1 && trackIdx == inAudioTrack && chunkBytes >= TARGET_CHUNK_BYTES)
+                // Prefer clean keyframe split after 7.0 MB, and enforce hard 8.85 MB cap so output never exceeds 9.0 MB
+                val shouldSplitVideo = (trackIdx == inVideoTrack && isSync && chunkBytes >= SOFT_CHUNK_BYTES)
+                val shouldSplitHardCap = (chunkBytes >= HARD_CHUNK_BYTES)
+                val shouldSplitAudioOnly = (inVideoTrack == -1 && trackIdx == inAudioTrack && chunkBytes >= SOFT_CHUNK_BYTES)
 
-                if (shouldSplitVideo || shouldSplitAudioOnly) {
+                if (shouldSplitVideo || shouldSplitHardCap || shouldSplitAudioOnly) {
                     closeChunk(currentChunk)
                     currentChunk = openNextChunk(videoFmt, audioFmt)
                     chunkBytes = 0L
@@ -376,7 +379,7 @@ object VideoEngine {
                     val pct = ((totalProcessedBytes * 99L) / totalBytes).toInt().coerceIn(1, 99)
                     onProgress(
                         pct,
-                        "✂️ Part $partNumber • ${VideoAdapter.formatBytes(totalProcessedBytes)} / ${VideoAdapter.formatBytes(totalBytes)}"
+                        "✂️ Part $partNumber • ${VideoAdapter.formatBytes(totalProcessedBytes)} /${VideoAdapter.formatBytes(totalBytes)}"
                     )
                 }
 
@@ -494,289 +497,4 @@ object VideoEngine {
             if (isQOrAbove) {
                 val values = ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/SplitMerge/Merged")
-                    put(MediaStore.Video.Media.IS_PENDING, 1)
-                }
-                mediaStoreUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IllegalStateException("Could not create output file in Movies/SplitMerge/Merged")
-                val pfd = resolver.openFileDescriptor(mediaStoreUri, "rw")
-                    ?: throw IllegalStateException("Could not open output file descriptor")
-                pfd.use { outFd ->
-                    muxer = MediaMuxer(outFd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                    runMuxLoop(context, items, totalBytes, muxer!!, isCancelled, onProgress)
-                }
-                val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-                resolver.update(mediaStoreUri, done, null, null)
-                onProgress(100, "Done!")
-                return mediaStoreUri
-            } else {
-                legacyFile = legacyMergedFile(fileName)
-                muxer = MediaMuxer(legacyFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                runMuxLoop(context, items, totalBytes, muxer!!, isCancelled, onProgress)
-                val contentUri = scanAndGetContentUri(context, legacyFile)
-                onProgress(100, "Done!")
-                return contentUri
-            }
-        } catch (t: Throwable) {
-            try {
-                if (mediaStoreUri != null) resolver.delete(mediaStoreUri, null, null)
-                legacyFile?.delete()
-            } catch (_: Exception) {}
-            throw t
-        } finally {
-            try {
-                muxer?.release()
-            } catch (_: Exception) {}
-        }
-    }
-
-    private fun runMuxLoop(
-        context: Context,
-        items: List<VideoItem>,
-        totalBytes: Long,
-        muxer: MediaMuxer,
-        isCancelled: () -> Boolean,
-        onProgress: (Int, String) -> Unit
-    ) {
-        val resolver = context.contentResolver
-        var outVideoTrack = -1
-        var outAudioTrack = -1
-        var muxerStarted = false
-
-        val buffer = ByteBuffer.allocateDirect(4 * 1024 * 1024)
-        val bufferInfo = MediaCodec.BufferInfo()
-
-        var globalVideoOffsetUs = 0L
-        var globalAudioOffsetUs = 0L
-        var lastWrittenVideoPtsUs = -1L
-        var lastWrittenAudioPtsUs = -1L
-        var processedBytes = 0L
-        var lastUiMs = 0L
-
-        for ((index, item) in items.withIndex()) {
-            if (isCancelled()) throw InterruptedException("Cancelled by user")
-            val extractor = MediaExtractor()
-            try {
-                resolver.openFileDescriptor(item.uri, "r")?.use { inFd ->
-                    extractor.setDataSource(inFd.fileDescriptor)
-                } ?: throw IllegalStateException("Cannot read ${item.name}")
-
-                var inVideoTrack = -1
-                var inAudioTrack = -1
-
-                for (t in 0 until extractor.trackCount) {
-                    val fmt = extractor.getTrackFormat(t)
-                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                    if (mime.startsWith("video/") && inVideoTrack == -1) {
-                        inVideoTrack = t
-                        if (outVideoTrack == -1) {
-                            outVideoTrack = muxer.addTrack(fmt)
-                            if (fmt.containsKey(MediaFormat.KEY_ROTATION)) {
-                                muxer.setOrientationHint(fmt.getInteger(MediaFormat.KEY_ROTATION))
-                            }
-                        }
-                    } else if (mime.startsWith("audio/") && inAudioTrack == -1) {
-                        inAudioTrack = t
-                        if (outAudioTrack == -1) {
-                            outAudioTrack = muxer.addTrack(fmt)
-                        }
-                    }
-                }
-
-                if (!muxerStarted) {
-                    muxer.start()
-                    muxerStarted = true
-                }
-
-                if (inVideoTrack != -1) extractor.selectTrack(inVideoTrack)
-                if (inAudioTrack != -1) extractor.selectTrack(inAudioTrack)
-
-                var maxVideoPtsUs = 0L
-                var maxAudioPtsUs = 0L
-                var firstVideoPtsUs = -1L
-                var firstAudioPtsUs = -1L
-                var lastVideoFrameDeltaUs = 33_333L
-                var lastAudioFrameDeltaUs = 21_333L
-
-                while (true) {
-                    if (isCancelled()) throw InterruptedException("Cancelled by user")
-
-                    val trackIdx = extractor.sampleTrackIndex
-                    if (trackIdx < 0) break
-
-                    buffer.clear()
-                    val sampleSize = extractor.readSampleData(buffer, 0)
-                    if (sampleSize < 0) break
-
-                    val sampleTime = extractor.sampleTime
-                    val flags = extractor.sampleFlags
-
-                    if (trackIdx == inVideoTrack && outVideoTrack != -1) {
-                        if (firstVideoPtsUs < 0L) firstVideoPtsUs = sampleTime
-                        val relPts = (sampleTime - firstVideoPtsUs).coerceAtLeast(0L)
-                        if (relPts > maxVideoPtsUs) {
-                            lastVideoFrameDeltaUs = (relPts - maxVideoPtsUs).coerceIn(8_000L, 100_000L)
-                            maxVideoPtsUs = relPts
-                        }
-                        var outPts = globalVideoOffsetUs + relPts
-                        if (outPts <= lastWrittenVideoPtsUs) outPts = lastWrittenVideoPtsUs + 1L
-                        lastWrittenVideoPtsUs = outPts
-                        bufferInfo.set(0, sampleSize, outPts, flags)
-                        muxer.writeSampleData(outVideoTrack, buffer, bufferInfo)
-                    } else if (trackIdx == inAudioTrack && outAudioTrack != -1) {
-                        if (firstAudioPtsUs < 0L) firstAudioPtsUs = sampleTime
-                        val relPts = (sampleTime - firstAudioPtsUs).coerceAtLeast(0L)
-                        if (relPts > maxAudioPtsUs) {
-                            lastAudioFrameDeltaUs = (relPts - maxAudioPtsUs).coerceIn(5_000L, 100_000L)
-                            maxAudioPtsUs = relPts
-                        }
-                        var outPts = globalAudioOffsetUs + relPts
-                        if (outPts <= lastWrittenAudioPtsUs) outPts = lastWrittenAudioPtsUs + 1L
-                        lastWrittenAudioPtsUs = outPts
-                        bufferInfo.set(0, sampleSize, outPts, flags)
-                        muxer.writeSampleData(outAudioTrack, buffer, bufferInfo)
-                    }
-
-                    processedBytes += sampleSize
-                    val now = System.currentTimeMillis()
-                    if (now - lastUiMs >= 400L) {
-                        lastUiMs = now
-                        val pct = ((processedBytes * 99L) / totalBytes).toInt().coerceIn(1, 99)
-                        onProgress(
-                            pct,
-                            "🔗 Clip ${index + 1}/${items.size} • ${VideoAdapter.formatBytes(processedBytes)} / ${VideoAdapter.formatBytes(totalBytes)}"
-                        )
-                    }
-
-                    extractor.advance()
-                }
-
-                val nextVideo = maxOf(globalVideoOffsetUs + maxVideoPtsUs + lastVideoFrameDeltaUs, lastWrittenVideoPtsUs + 1000L)
-                val nextAudio = maxOf(globalAudioOffsetUs + maxAudioPtsUs + lastAudioFrameDeltaUs, lastWrittenAudioPtsUs + 1000L)
-                val syncOffset = maxOf(nextVideo, nextAudio)
-                globalVideoOffsetUs = syncOffset
-                globalAudioOffsetUs = syncOffset
-            } finally {
-                extractor.release()
-            }
-        }
-
-        if (muxerStarted) {
-            muxer.stop()
-        }
-    }
-
-    private fun mergeWithMedia3(
-        context: Context,
-        uris: List<Uri>,
-        fileName: String,
-        isCancelled: () -> Boolean,
-        onProgress: (Int, String) -> Unit
-    ): Uri {
-        val isQOrAbove = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-        val outFile = if (isQOrAbove) {
-            val outDir = File(
-                context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir,
-                "SplitMergeTemp"
-            ).apply { mkdirs() }
-            File(outDir, fileName)
-        } else {
-            legacyMergedFile(fileName)
-        }
-
-        val latch = CountDownLatch(1)
-        val errRef = AtomicReference<Throwable?>(null)
-        val mainHandler = Handler(Looper.getMainLooper())
-        val progressHolder = ProgressHolder()
-        var transformer: Transformer? = null
-
-        mainHandler.post {
-            try {
-                val editedItems = uris.map { uri ->
-                    EditedMediaItem.Builder(MediaItem.fromUri(uri)).build()
-                }
-                val sequence = EditedMediaItemSequence(editedItems)
-                val composition = Composition.Builder(listOf(sequence)).build()
-
-                transformer = Transformer.Builder(context)
-                    .addListener(object : Transformer.Listener {
-                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                            latch.countDown()
-                        }
-
-                        override fun onError(
-                            composition: Composition,
-                            exportResult: ExportResult,
-                            exportException: ExportException
-                        ) {
-                            errRef.set(exportException)
-                            latch.countDown()
-                        }
-                    })
-                    .build()
-
-                transformer?.start(composition, outFile.absolutePath)
-
-                val poller = object : Runnable {
-                    override fun run() {
-                        val t = transformer ?: return
-                        if (latch.count == 0L) return
-                        if (isCancelled()) {
-                            try { t.cancel() } catch (_: Exception) {}
-                            errRef.set(InterruptedException("Cancelled by user"))
-                            latch.countDown()
-                            return
-                        }
-                        val state = t.getProgress(progressHolder)
-                        if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                            onProgress(
-                                progressHolder.progress.coerceIn(1, 99),
-                                "🔄 Hardware-merging (${progressHolder.progress}%)..."
-                            )
-                        }
-                        mainHandler.postDelayed(this, 500L)
-                    }
-                }
-                mainHandler.postDelayed(poller, 500L)
-            } catch (t: Throwable) {
-                errRef.set(t)
-                latch.countDown()
-            }
-        }
-
-        latch.await()
-        errRef.get()?.let {
-            outFile.delete()
-            throw it
-        }
-
-        if (!isQOrAbove) {
-            val contentUri = scanAndGetContentUri(context, outFile)
-            onProgress(100, "Done!")
-            return contentUri
-        }
-
-        val resolver = context.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/SplitMerge/Merged")
-            put(MediaStore.Video.Media.IS_PENDING, 1)
-        }
-        val mediaUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return Uri.fromFile(outFile)
-
-        return try {
-            resolver.openOutputStream(mediaUri)?.use { out ->
-                outFile.inputStream().use { inp -> inp.copyTo(out) }
-            }
-            outFile.delete()
-            resolver.update(mediaUri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-            onProgress(100, "Done!")
-            mediaUri
-        } catch (_: Exception) {
-            Uri.fromFile(outFile)
-        }
-    }
-}
+                    put(MediaStore.Video.Media.MIME_TYPE, "v
