@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "QuickMerge"
+rootProject.name = "SplitMerge"
 include(":app")
